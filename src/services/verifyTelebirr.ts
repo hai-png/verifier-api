@@ -376,7 +376,7 @@ async function fetchFromPrimarySource(
     baseUrl: string,
     options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<TelebirrReceipt | null> {
-    const url = `${baseUrl}${reference}`;
+    const url = `${baseUrl}${encodeURIComponent(reference)}`;
 
     try {
         logger.info('Attempting to fetch Telebirr receipt from primary source.');

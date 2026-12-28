@@ -13,7 +13,7 @@
 import { Prisma } from '@prisma/client';
 import { resolveAppUrl } from '../config/appUrl';
 import { Router, Request, Response, NextFunction } from 'express';
-import { runSmartVerify } from '../services/verifyUniversal';
+import { prepareVerification, runSmartVerify } from '../services/verifyUniversal';
 import { extractPaymentDetails, extractPayerAccount, maskCbeAccount, payerMatches } from '../utils/paymentMatch';
 import { checkReceiptRecipient, payoutAccountDestination } from '../utils/recipientCheck';
 import { creditedPartyFromData } from '../utils/verifyRecipient';
@@ -845,11 +845,6 @@ router.get('/:id/recent-order', async (req: Request, res: Response): Promise<voi
   }
 
   const orderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
-  if (!orderId) {
-    res.status(400).json({ success: false, error: 'orderId is required.' });
-    return;
-  }
-
   try {
     const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const paymentLink = await prisma.paymentLink.findFirst({
@@ -876,15 +871,22 @@ router.get('/:id/recent-order', async (req: Request, res: Response): Promise<voi
       return;
     }
 
+    // Without an orderId, answer with this link's newest order. Scoped by link,
+    // never by product: a product's links must not report each other's sales.
     const order = await prisma.order.findFirst({
       where: {
-        id: orderId,
         workspaceId: paymentLink.workspaceId,
         status: 'PAID',
-        ...(paymentLink.productId
-          ? { productId: paymentLink.productId }
+        ...(orderId
+          ? {
+              id: orderId,
+              ...(paymentLink.productId
+                ? { productId: paymentLink.productId }
+                : { paymentLinkId: paymentLink.id }),
+            }
           : { paymentLinkId: paymentLink.id }),
       },
+      orderBy: { createdAt: 'desc' },
       select: {
         id: true,
         buyerName: true,
@@ -1145,6 +1147,31 @@ router.post('/:id/confirm', confirmThrottleMiddleware, async (req: Request, res:
     verificationInput.phoneNumber = normalizedBuyerPhone ?? undefined;
   }
 
+  // The unique key of an order must be what the provider is actually asked for,
+  // not what the buyer typed. Invisible characters, a receipt URL, or the
+  // reference and account suffix run together all name one payment.
+  const prepared = prepareVerification({ ...verificationInput, provider: trimmedProvider });
+  let orderReference = prepared.ok
+    ? normaliseOrderReference(prepared.plan.reference)
+    : normalizedReference;
+  if (prepared.ok) {
+    // Anything else (`?x`, `#a`, `/`) can reach the same receipt under a new key.
+    if (!/^[A-Z0-9-]+$/.test(orderReference)) {
+      res.status(400).json({ success: false, error: 'reference may only contain letters, digits and hyphens.' });
+      return;
+    }
+    if (orderReference !== normalizedReference && (await findOrderByReferenceCaseInsensitive(orderReference))) {
+      res.status(409).json({
+        success: false,
+        code: 'REFERENCE_ALREADY_USED',
+        error: 'This payment reference has already been used.',
+        alreadyOwnedByCurrentBuyer: false,
+        existingOrder: null,
+      });
+      return;
+    }
+  }
+
   const verifyResult = await runSmartVerify({
     ...verificationInput,
     provider: trimmedProvider,
@@ -1157,6 +1184,26 @@ router.post('/:id/confirm', confirmThrottleMiddleware, async (req: Request, res:
       details: verifyResult.details,
     });
     return;
+  }
+
+  // A CBE receipt token and the FT number name the same transaction. Key the
+  // order on the FT number the bank reports, whichever one the buyer pasted.
+  const bankReference = (verifyResult.data as { reference?: unknown } | undefined)?.reference;
+  const ft = trimmedProvider === 'cbe' && typeof bankReference === 'string'
+    ? bankReference.trim().toUpperCase().match(/^FT[A-Z0-9]{10}/)?.[0]
+    : undefined;
+  if (ft && ft !== orderReference) {
+    orderReference = ft;
+    if (await findOrderByReferenceCaseInsensitive(ft)) {
+      res.status(409).json({
+        success: false,
+        code: 'REFERENCE_ALREADY_USED',
+        error: 'This payment reference has already been used.',
+        alreadyOwnedByCurrentBuyer: false,
+        existingOrder: null,
+      });
+      return;
+    }
   }
 
   const { amount: verifiedAmount, account: verifiedAccount } = extractPaymentDetails(
@@ -1297,7 +1344,7 @@ router.post('/:id/confirm', confirmThrottleMiddleware, async (req: Request, res:
     buyerName: normalizedBuyerName,
     buyerPhone: normalizedBuyerPhone,
     buyerEmail: normalizedBuyerEmail,
-    reference: normalizedReference,
+    reference: orderReference,
     provider: trimmedProvider,
     amountPaid: verifiedAmount,
     payoutAccount: payoutAccount.account,
@@ -1319,6 +1366,15 @@ router.post('/:id/confirm', confirmThrottleMiddleware, async (req: Request, res:
       : await prisma.order.create({ data: orderData });
   } catch (orderError) {
     // Nothing to compensate: the transaction rolled the claim back.
+    // Two confirms racing on one reference: the unique index picks the winner.
+    if (orderError instanceof Prisma.PrismaClientKnownRequestError && orderError.code === 'P2002') {
+      res.status(409).json({
+        success: false,
+        code: 'REFERENCE_ALREADY_USED',
+        error: 'This payment reference has already been used.',
+      });
+      return;
+    }
     throw orderError;
   }
 
