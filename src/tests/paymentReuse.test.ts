@@ -96,3 +96,20 @@ test('recent-order answers for a link without an order id', async (t) => {
   assert.equal(res.status, 200);
   assert.equal(((await res.json()) as any).recentOrder.amountPaid, 500);
 });
+
+test('an old payment cannot be spent on a new link', async (t) => {
+  orders.length = 0;
+  const { server, base } = await serve();
+  t.after(() => server.close());
+  const day = (offsetDays: number) => {
+    const d = new Date(Date.now() + offsetDays * 86_400_000);
+    return `${String(d.getUTCDate()).padStart(2, '0')}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${d.getUTCFullYear()} 12:00:00`;
+  };
+  (link as any).createdAt = new Date();
+  telebirr.verifyTelebirr = async () => ({ ...receipt, paymentDate: day(-40) });
+  assert.equal(await confirm(base, 'telebirr', 'OLD1234567'), 409);
+  telebirr.verifyTelebirr = async () => ({ ...receipt, paymentDate: day(0) });
+  assert.equal(await confirm(base, 'telebirr', 'NEW1234567'), 201);
+  telebirr.verifyTelebirr = async () => receipt;
+  assert.equal(await confirm(base, 'telebirr', 'NODATE4567'), 201, 'unreadable date never blocks');
+});

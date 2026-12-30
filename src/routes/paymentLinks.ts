@@ -10,6 +10,7 @@
  * POST   /payment-links/:id/confirm   PUBLIC — buyer payment confirmation
  */
 
+import { paidBeforeLink, receiptDateReadings } from '../utils/receiptDate';
 import { Prisma } from '@prisma/client';
 import { resolveAppUrl } from '../config/appUrl';
 import { Router, Request, Response, NextFunction } from 'express';
@@ -1204,6 +1205,19 @@ router.post('/:id/confirm', confirmThrottleMiddleware, async (req: Request, res:
       });
       return;
     }
+  }
+
+  // Money that moved before this link existed was paid for something else.
+  if (paidBeforeLink(verifyResult.data, paymentLink.createdAt)) {
+    res.status(409).json({
+      success: false,
+      code: 'PAYMENT_PREDATES_LINK',
+      error: 'This payment was made before this payment link was created.',
+    });
+    return;
+  }
+  if (receiptDateReadings(verifyResult.data).length === 0) {
+    logger.warn(`[PAY:CONFIRM] ${trimmedProvider} receipt has no readable date; age not checked`);
   }
 
   const { amount: verifiedAmount, account: verifiedAccount } = extractPaymentDetails(
